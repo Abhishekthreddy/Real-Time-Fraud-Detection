@@ -28,7 +28,8 @@ fraud_detection/
 │   ├── feature_engineering.py    # feature engineering + temporal split + SMOTE
 │   ├── evaluate_auc_pr.py        # 3-model AUC-PR comparison
 │   ├── train_xgboost.py          # train + persist the XGBoost model
-│   └── test_xgboost.py           # score the saved model on the test set
+│   ├── test_xgboost.py           # score the saved model on the test set
+│   └── api.py                    # FastAPI real-time scoring service
 ├── processed/                    # generated: train.csv, val.csv, test.csv
 ├── models/                       # generated: xgboost_model.json + metadata
 ├── plots/                        # generated: EDA + evaluation figures
@@ -57,6 +58,7 @@ python src/feature_engineering.py  # 2. features + splits      -> processed/
 python src/evaluate_auc_pr.py      # 3. 3-model comparison     -> plots/
 python src/train_xgboost.py        # 4. train + save XGBoost   -> models/
 python src/test_xgboost.py         # 5. final test evaluation  -> plots/
+uvicorn src.api:app --reload       # 6. real-time scoring API  -> http://127.0.0.1:8000/docs
 ```
 
 ---
@@ -151,6 +153,22 @@ time, never seen in training) at the stored 0.9793 threshold.
 is judged on a future period it never observed. Result is consistent with the
 comparison run (0.741) up to early-stopping differences. Plot saved to
 `plots/xgboost_test_evaluation.png`.
+
+### 6. Real-Time Scoring API — `src/api.py`
+
+The saved model wrapped behind FastAPI (`uvicorn src.api:app --reload`):
+
+- **`POST /predict`** — accepts raw transaction fields (`Time`, `V1`–`V28`,
+  `Amount`, optional `prev_time`) and derives `hour_of_day`, `time_delta`,
+  and `log_amount` server-side with the exact training formulas — no
+  train/serve skew. Returns `fraud_probability`, `is_fraud`, and the threshold.
+- **`GET /health`**, **`GET /`** — liveness and model info; **`GET /docs`** — Swagger UI.
+- Model + decision threshold load once at startup from `models/`.
+- Pydantic validation rejects malformed payloads with HTTP 422.
+
+Live demo on 16 held-out transactions: **15/16 correct** (the one miss is a
+known model false negative, consistent with 72.7% test recall) at a **median
+latency of ~19 ms** per request.
 
 ## Next Steps
 
