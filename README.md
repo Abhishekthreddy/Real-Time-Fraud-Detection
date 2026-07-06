@@ -29,7 +29,13 @@ fraud_detection/
 │   ├── evaluate_auc_pr.py        # 3-model AUC-PR comparison
 │   ├── train_xgboost.py          # train + persist the XGBoost model
 │   ├── test_xgboost.py           # score the saved model on the test set
-│   └── api.py                    # FastAPI real-time scoring service
+│   ├── api.py                    # FastAPI real-time scoring service
+│   └── kafka_producer.py         # streams test transactions into Kafka
+├── docker/
+│   └── flink-consumer/           # PyFlink job: Kafka -> FastAPI -> Kafka
+│       ├── Dockerfile
+│       └── consumer_job.py
+├── docker-compose.yml            # Kafka (KRaft) + Flink consumer stack
 ├── processed/                    # generated: train.csv, val.csv, test.csv
 ├── models/                       # generated: xgboost_model.json + metadata
 ├── plots/                        # generated: EDA + evaluation figures
@@ -59,6 +65,16 @@ python src/evaluate_auc_pr.py      # 3. 3-model comparison     -> plots/
 python src/train_xgboost.py        # 4. train + save XGBoost   -> models/
 python src/test_xgboost.py         # 5. final test evaluation  -> plots/
 uvicorn src.api:app --reload       # 6. real-time scoring API  -> http://127.0.0.1:8000/docs
+```
+
+Streaming pipeline (requires Docker Desktop and the API running on the host):
+
+```bash
+docker compose up -d --build                          # Kafka broker + Flink consumer
+uvicorn src.api:app --host 0.0.0.0 --port 8000        # scoring API (host)
+python src/kafka_producer.py --limit 1000 --rate 50   # stream test data -> 'transactions'
+docker logs -f fraud-flink-consumer                   # watch scored events
+# results are also written to the 'predictions' topic
 ```
 
 ---
@@ -169,6 +185,36 @@ The saved model wrapped behind FastAPI (`uvicorn src.api:app --reload`):
 Live demo on 16 held-out transactions: **15/16 correct** (the one miss is a
 known model false negative, consistent with 72.7% test recall) at a **median
 latency of ~19 ms** per request.
+
+### 7. Streaming Pipeline — Kafka + Flink on Docker
+
+Real-time event flow wired with `docker-compose.yml`:
+
+```
+kafka_producer.py ──> Kafka topic         PyFlink job          FastAPI /predict
+(test.csv rows)       'transactions' ──> (consumer_job.py) ──> (host, XGBoost)
+                                              │
+                                              v
+                                        Kafka topic 'predictions'
+```
+
+- **Kafka** — single-node KRaft broker (`apache/kafka:3.8.1`), no ZooKeeper.
+  Dual listeners: `localhost:9092` for host clients, `kafka:19092` inside the
+  Docker network. Topics: `transactions` (3 partitions), `predictions`.
+- **Producer** (`src/kafka_producer.py`) — streams `processed/test.csv` rows as
+  JSON at a configurable rate (`--skip/--limit/--rate`), carrying `prev_time`
+  so the API can derive `time_delta`, plus the true label for demo accuracy.
+  Measured ~1,000 msg/s unthrottled.
+- **Flink consumer** (`docker/flink-consumer/`) — PyFlink 1.20 job in a local
+  mini-cluster container. Reads `transactions`, POSTs each event to the FastAPI
+  service on the host (with retry for transient network failures), and sinks
+  the enriched result to `predictions` (also visible via
+  `docker logs fraud-flink-consumer`).
+
+End-to-end demo: **6,000 transactions streamed through the full path with
+zero errors after retries — every fraud decision identical to offline scoring**
+(10/10 catchable frauds flagged ≥ 0.998, one known false negative, zero false
+alarms).
 
 ## Next Steps
 
