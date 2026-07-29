@@ -1,224 +1,346 @@
 # Real Time Fraud Detection Pipeline
 
-An end-to-end machine learning pipeline for detecting fraudulent credit card
-transactions on a highly imbalanced dataset (0.17% fraud). The project covers
-exploratory data analysis, temporal-aware feature engineering, class balancing
-with SMOTE, and model evaluation using **AUC-PR** — the appropriate metric for
-extreme class imbalance.
+An end-to-end, production-shaped ML system for detecting fraudulent card
+transactions in a stream — from exploratory analysis through a monitored,
+containerized, explainable scoring service.
 
-## Dataset
+The dataset is severely imbalanced (**0.173% fraud**), so the whole pipeline is
+built around that constraint: temporal splits to prevent leakage, SMOTE on the
+training set only, **AUC-PR** rather than accuracy as the headline metric, and a
+decision threshold tuned on validation data.
 
-The [Credit Card Fraud Detection dataset](https://www.kaggle.com/mlg-ulb/creditcardfraud)
-(`data/creditcard.csv`):
+<p>
+<img alt="Python" src="https://img.shields.io/badge/Python-3.12%2F3.14-3776AB?logo=python&logoColor=white">
+<img alt="XGBoost" src="https://img.shields.io/badge/XGBoost-3.3-EC4E20">
+<img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white">
+<img alt="Kafka" src="https://img.shields.io/badge/Kafka-3.8-231F20?logo=apachekafka&logoColor=white">
+<img alt="Flink" src="https://img.shields.io/badge/PyFlink-1.20-E6526F?logo=apacheflink&logoColor=white">
+<img alt="Feast" src="https://img.shields.io/badge/Feast-0.65-FF6B6B">
+<img alt="Redis" src="https://img.shields.io/badge/Redis-7.4-DC382D?logo=redis&logoColor=white">
+<img alt="Prometheus" src="https://img.shields.io/badge/Prometheus-3.1-E6522C?logo=prometheus&logoColor=white">
+<img alt="Grafana" src="https://img.shields.io/badge/Grafana-11.4-F46800?logo=grafana&logoColor=white">
+<img alt="Docker" src="https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white">
+</p>
 
-- **284,807** transactions over a **48-hour** window, **492** fraud (0.173%)
-- `Time` — seconds elapsed from the first transaction
-- `V1`–`V28` — anonymised PCA components
-- `Amount` — transaction amount
-- `Class` — target (0 = legit, 1 = fraud)
+---
 
-## Project Structure
+## Architecture
+
+```mermaid
+flowchart LR
+    CSV[("processed/<br/>test.csv")]:::data --> PROD["kafka_producer.py"]:::code
+    PROD -->|"JSON, ~1000 msg/s"| T1[["Kafka topic<br/><b>transactions</b>"]]:::kafka
+    T1 --> FLINK["PyFlink job<br/>consumer_job.py"]:::code
+    FLINK <-->|"HTTP /predict"| API
+    FLINK -->|"enriched result"| T2[["Kafka topic<br/><b>predictions</b>"]]:::kafka
+
+    subgraph SERVING["FastAPI :8000"]
+        API["XGBoost scorer<br/>+ SHAP explainer"]:::api
+    end
+
+    PQ[("transactions<br/>.parquet")]:::data -->|"feast materialize"| REDIS[("Redis<br/>online store")]:::store
+    REDIS -->|"Feast lookup, 0.66 ms"| API
+
+    API -->|"/metrics"| PROM["Prometheus :9090"]:::mon
+    PROM --> GRAF["Grafana :3000<br/>dashboard"]:::mon
+
+    classDef data fill:#e8f0fe,stroke:#4285f4,color:#000
+    classDef code fill:#e6f4ea,stroke:#34a853,color:#000
+    classDef kafka fill:#fce8e6,stroke:#ea4335,color:#000
+    classDef api fill:#fef7e0,stroke:#fbbc04,color:#000
+    classDef store fill:#f3e8fd,stroke:#a142f4,color:#000
+    classDef mon fill:#e0f7fa,stroke:#00acc1,color:#000
+```
+
+**Flow:** the producer replays held-out test transactions into Kafka → a PyFlink
+job consumes them and calls the scoring API → the API assembles features (inline
+or from the Feast/Redis online store), scores with XGBoost, and attaches a SHAP
+explanation → results land on a second Kafka topic while Prometheus scrapes the
+API and Grafana renders the dashboard.
+
+---
+
+## Results
+
+### Model
+
+| Metric | Validation | Test (held-out future) |
+|---|:---:|:---:|
+| **AUC-PR** | 0.8288 | **0.7370** |
+| ROC-AUC | — | 0.9575 |
+| Fraud precision | 0.982 | 0.889 |
+| Fraud recall | 0.764 | 0.727 |
+
+On the test window the model catches **16 of 22 frauds with only 2 false alarms**
+out of 28,481 transactions. Random baseline AUC-PR is 0.0008, so this is ~920×
+better than chance.
+
+The validation → test drop (0.829 → 0.737) is expected and honest: the split is
+**temporal**, so the model is judged on a future period it never observed.
+
+### Model selection
+
+| Model | AUC-PR (Val) | AUC-PR (Test) |
+|---|:---:|:---:|
+| Logistic Regression | 0.8428 | 0.6483 |
+| Random Forest | 0.8306 | 0.7186 |
+| **XGBoost** | 0.8288 | **0.7409** |
+
+XGBoost generalises best to the unseen future window despite a marginally lower
+validation score.
+
+### Pipeline (measured end-to-end)
+
+| | |
+|---|---|
+| Streaming run | **4,000 / 4,000 transactions scored, 0 errors** |
+| Accuracy on that run | 3,999 / 4,000 (8 of 9 frauds caught, 0 false alarms) |
+| Producer throughput | ~1,000 msg/s |
+| Scoring latency (p50 / p95) | 3.8 ms / 5.9 ms |
+| SHAP overhead (p95) | 4.8 ms |
+| Feast/Redis lookup | 0.66 ms for 32 features |
+| Feature-store hit rate | 100% |
+
+---
+
+## Quick start
+
+### Option A — pull prebuilt images (no build)
+
+```bash
+git clone https://github.com/Abhishekthreddy/Real-Time-Fraud-Detection.git
+cd Real-Time-Fraud-Detection
+
+docker compose pull           # fetch abhishekthreddy/fraud-api + fraud-flink-consumer
+docker compose up -d --no-build
+```
+
+The images carry the trained model, the Feast repo, and the materialization
+parquet, so no dataset or training run is needed to bring the stack up.
+(`docker compose pull` is required — the services also declare `build:`, so a
+plain `up` would rebuild from source instead of using Docker Hub.)
+
+### Option B — build from source
+
+```bash
+python -m venv .venv && .venv\Scripts\activate   # Windows
+pip install -r requirements.txt
+
+# 1. Get data/creditcard.csv from Kaggle, then:
+python src/feature_engineering.py    # engineered splits -> processed/
+python src/train_xgboost.py          # trains + saves the model -> models/
+python src/build_feature_store.py    # Feast offline parquet
+
+docker compose up -d --build
+```
+
+Then:
+
+| Service | URL |
+|---|---|
+| API docs (Swagger) | http://localhost:8000/docs |
+| Grafana dashboard | http://localhost:3000 (anonymous access) |
+| Prometheus | http://localhost:9090 |
+
+### Drive traffic through the pipeline
+
+```bash
+python src/kafka_producer.py --skip 4000 --limit 4000 --rate 0
+docker logs -f fraud-flink-consumer     # watch scored events stream by
+```
+
+The Grafana dashboard updates live: throughput, fraud rate, latency percentiles,
+feature-store hit/miss, and SHAP cost.
+
+---
+
+## The API
+
+```bash
+# Inline feature computation
+curl -X POST localhost:8000/predict -H "Content-Type: application/json" -d '{...}'
+
+# Features served from the Feast/Redis online store
+curl localhost:8000/predict/4730
+```
+
+```json
+{
+  "fraud_probability": 0.999599,
+  "is_fraud": true,
+  "threshold": 0.979299,
+  "feature_source": "feast_redis",
+  "explanation": {
+    "base_log_odds": -0.0316,
+    "output_log_odds": 7.8221,
+    "top_features": [
+      { "feature": "V14", "value": -6.066, "shap_value": 5.6429, "effect": "increases_risk" },
+      { "feature": "V4",  "value":  5.804, "shap_value": 1.2281, "effect": "increases_risk" },
+      { "feature": "V10", "value": -2.223, "shap_value": 1.2090, "effect": "increases_risk" }
+    ]
+  }
+}
+```
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /predict` | Score a transaction, deriving features inline |
+| `GET /predict/{tx_id}` | Score using features read from Feast/Redis |
+| `GET /metrics` | Prometheus exposition |
+| `GET /health` | Model, explainer, and feature-store status |
+| `GET /docs` | Swagger UI |
+
+Both paths accept `?explain=false` to skip SHAP and `?top_k=N` to control how
+many contributing features are returned. **Both produce byte-identical scores**
+for the same transaction — verified — which is the point of routing features
+through a single definition.
+
+---
+
+## Project structure
 
 ```
 fraud_detection/
-├── data/
-│   └── creditcard.csv            # raw dataset
 ├── src/
-│   ├── eda.py                    # exploratory data analysis
-│   ├── feature_engineering.py    # feature engineering + temporal split + SMOTE
+│   ├── eda.py                    # 5-step exploratory analysis
+│   ├── feature_engineering.py    # features + temporal split + SMOTE
 │   ├── evaluate_auc_pr.py        # 3-model AUC-PR comparison
-│   ├── train_xgboost.py          # train + persist the XGBoost model
-│   ├── test_xgboost.py           # score the saved model on the test set
-│   ├── api.py                    # FastAPI real-time scoring service
-│   └── kafka_producer.py         # streams test transactions into Kafka
+│   ├── train_xgboost.py          # train + persist the model
+│   ├── test_xgboost.py           # held-out test evaluation
+│   ├── build_feature_store.py    # Feast offline parquet
+│   ├── api.py                    # FastAPI: scoring + SHAP + metrics
+│   └── kafka_producer.py         # replays test data into Kafka
+├── feature_repo/                 # Feast: entity, feature view, config
 ├── docker/
-│   └── flink-consumer/           # PyFlink job: Kafka -> FastAPI -> Kafka
-│       ├── Dockerfile
-│       └── consumer_job.py
-├── docker-compose.yml            # Kafka (KRaft) + Flink consumer stack
-├── processed/                    # generated: train.csv, val.csv, test.csv
-├── models/                       # generated: xgboost_model.json + metadata
-├── plots/                        # generated: EDA + evaluation figures
-├── requirements.txt
-└── README.md
-```
-
-## Setup
-
-```bash
-# create and activate a local virtual environment
-python -m venv .venv
-.venv\Scripts\activate          # Windows (PowerShell/CMD)
-# source .venv/bin/activate     # macOS / Linux
-
-pip install -r requirements.txt
-```
-
-## Usage
-
-Run each stage **from the project root** (scripts use paths relative to the root):
-
-```bash
-python src/eda.py                  # 1. exploratory analysis  -> plots/
-python src/feature_engineering.py  # 2. features + splits      -> processed/
-python src/evaluate_auc_pr.py      # 3. 3-model comparison     -> plots/
-python src/train_xgboost.py        # 4. train + save XGBoost   -> models/
-python src/test_xgboost.py         # 5. final test evaluation  -> plots/
-uvicorn src.api:app --reload       # 6. real-time scoring API  -> http://127.0.0.1:8000/docs
-```
-
-Streaming pipeline (requires Docker Desktop and the API running on the host):
-
-```bash
-docker compose up -d --build                          # Kafka broker + Flink consumer
-uvicorn src.api:app --host 0.0.0.0 --port 8000        # scoring API (host)
-python src/kafka_producer.py --limit 1000 --rate 50   # stream test data -> 'transactions'
-docker logs -f fraud-flink-consumer                   # watch scored events
-# results are also written to the 'predictions' topic
+│   ├── api/                      # API image (also runs feast materialize)
+│   ├── flink-consumer/           # PyFlink streaming job
+│   ├── prometheus/               # scrape config
+│   └── grafana/                  # provisioned datasource + dashboard
+├── docker-compose.yml            # 7-service stack
+├── Makefile                      # common tasks
+├── models/                       # trained model + metadata
+└── plots/                        # EDA + evaluation figures
 ```
 
 ---
 
-## Progress So Far
+## How it was built
 
-### 1. Exploratory Data Analysis — `src/eda.py`
+<details>
+<summary><b>1 · Exploratory analysis</b> — <code>src/eda.py</code></summary>
 
-Five-step EDA, all figures saved to `plots/`:
+284,807 transactions, 31 columns, zero nulls.
 
 | Step | Finding |
-|------|---------|
-| Basic shape & types | 284,807 rows × 31 cols, **zero nulls**, all float64 except `Class` |
-| Class imbalance | 492 fraud vs 284,315 legit — **1 fraud per 578** transactions |
-| Amount analysis | Fraud median **\$9.25** vs legit \$22; distributions differ (Mann-Whitney p ≈ 8.6e-6) |
-| Time analysis | Data spans exactly **48 h**; fraud peaks around **hour 19** |
-| V1–V28 overview | Most discriminative features: **V3, V14, V17, V12, V10** |
+|---|---|
+| Shape & types | 284,807 × 31, no missing values |
+| Class imbalance | 492 fraud vs 284,315 legit — 1 per 578 |
+| Amount | Fraud median **\$9.25** vs legit \$22 (Mann-Whitney p ≈ 8.6e-6) |
+| Time | Exactly 48 h of data; fraud peaks near hour 19 |
+| V1–V28 | Most discriminative: **V3, V14, V17, V12, V10** |
 
-### 2. Feature Engineering & Splitting — `src/feature_engineering.py`
+</details>
 
-Three engineered features added:
+<details>
+<summary><b>2 · Feature engineering &amp; temporal split</b> — <code>src/feature_engineering.py</code></summary>
 
-- **`hour_of_day`** = `(Time % 86400) / 3600` — captures the daily cycle
-- **`time_delta`** = gap in seconds since the previous transaction
-- **`log_amount`** = `log1p(Amount)` — compresses the heavy right tail
+Three engineered features:
 
-**Temporal split** (sorted by `Time`, no shuffling — prevents leakage):
+- `hour_of_day` = `(Time % 86400) / 3600` — daily cycle
+- `time_delta` — seconds since the previous transaction
+- `log_amount` = `log1p(Amount)` — compresses a heavy right tail
 
-| Split | Rows | Time range | Fraud |
-|-------|------|------------|-------|
+Split by **time**, not randomly:
+
+| Split | Rows | Window | Fraud |
+|---|---|---|---|
 | Train | 213,605 | 0 – 38.7 h | 398 (0.186%) |
-| Val   | 42,721  | 38.7 – 43.8 h | 72 (0.169%) |
-| Test  | 28,481  | 43.8 – 48.0 h | 22 (0.077%) |
+| Val | 42,721 | 38.7 – 43.8 h | 72 (0.169%) |
+| Test | 28,481 | 43.8 – 48.0 h | 22 (0.077%) |
 
-Verified non-overlapping: `train.max < val.min < val.max < test.min`.
+Verified non-overlapping (`train.max < val.min < val.max < test.min`). **SMOTE is
+applied to the training set only** (398 → 213,207 fraud); validation and test
+keep the real imbalance so metrics reflect production.
 
-**SMOTE applied to the training set only** (val/test keep the natural imbalance
-to reflect production): training fraud oversampled from 398 → 213,207 (1:1).
-Outputs saved to `processed/train.csv`, `val.csv`, `test.csv`.
+</details>
 
-### 3. AUC-PR Evaluation — `src/evaluate_auc_pr.py`
+<details>
+<summary><b>3 · Training</b> — <code>src/train_xgboost.py</code></summary>
 
-Three baselines trained on the SMOTE'd set and scored on val/test. Decision
-threshold tuned to maximise F1 on the validation set.
+Early-stopped at iteration 250/500 on validation AUC-PR. `scale_pos_weight=1`
+because SMOTE already balanced the labels. Decision threshold **0.9793** chosen
+to maximise F1 on validation.
 
-| Model | AUC-PR (Val) | AUC-PR (Test) | Fraud Precision (Test) | Fraud Recall (Test) |
-|-------|:---:|:---:|:---:|:---:|
-| Logistic Regression | 0.8428 | 0.6483 | 0.762 | 0.727 |
-| Random Forest | 0.8306 | 0.7186 | 0.800 | 0.727 |
-| **XGBoost** | 0.8292 | **0.7409** | **0.842** | 0.727 |
+Top gain importance: **V14 (0.62)**, V10, V12, V4, V17 — with the engineered
+`time_delta` and `hour_of_day` both in the top 10, confirming they carry signal.
 
-Random baseline (test) ≈ 0.0008, so all models are well above chance.
-**XGBoost generalises best** on the held-out future period (highest test AUC-PR
-and precision). PR curves, an AUC-PR bar chart, and confusion matrices are saved
-to `plots/auc_pr_evaluation.png`.
+</details>
 
-### 4. XGBoost Training — `src/train_xgboost.py`
+<details>
+<summary><b>4 · Streaming</b> — <code>docker/flink-consumer/</code></summary>
 
-XGBoost retrained on the SMOTE-balanced training set, using the validation set
-for **early stopping** on AUC-PR (`scale_pos_weight=1` since SMOTE already
-balanced the labels).
+Single-node Kafka in **KRaft mode** (no ZooKeeper) with dual listeners:
+`localhost:9092` for host clients, `kafka:19092` inside the compose network.
 
-- **Best iteration:** 250 (of max 500) — early-stopped
-- **Validation AUC-PR:** 0.8288
-- **Decision threshold** (max-F1 on val): **0.9793**
-- At that threshold: **98.2% precision / 76.4% recall** on fraud (55/72 caught, 1 false alarm)
+A PyFlink 1.20 job reads `transactions`, scores each event via the API, and
+sinks enriched results to `predictions`. Running the API as a container on the
+same Docker network (rather than on the host) removed the transient
+`host.docker.internal` connection drops seen under burst load — error rate went
+from 7/4000 to **0/4000**.
 
-Top features by gain importance: **V14 (0.62)**, V10, V12, V4, V17 — plus the
-engineered `time_delta` and `hour_of_day` in the top 10, confirming they add
-signal. Model and metadata persisted to `models/xgboost_model.json` and
-`models/xgboost_meta.json`.
+</details>
 
-### 5. Final Test Evaluation — `src/test_xgboost.py`
+<details>
+<summary><b>5 · Explainability, feature store, monitoring</b></summary>
 
-Saved model loaded and scored **once** on the held-out test set (last 10% of
-time, never seen in training) at the stored 0.9793 threshold.
+**SHAP** — a `TreeExplainer` is built once at startup; each prediction returns
+the top-k feature contributions in log-odds space. Verified correct:
+`base_log_odds + Σ shap` passed through a sigmoid reproduces the model's
+probability exactly.
 
-| Metric | Value |
-|--------|:---:|
-| **AUC-PR** | **0.7370** |
-| ROC-AUC | 0.9575 |
-| Fraud precision | 0.889 |
-| Fraud recall | 0.727 |
+**Feast + Redis** — the 32 model features are materialized into Redis keyed by
+`tx_id` (28,481 keys), letting the API serve features by lookup instead of
+recomputation. The feature view is defined from the same list stored in
+`models/xgboost_meta.json`, so training and serving cannot drift.
 
-|                | Predicted Legit | Predicted Fraud |
-|----------------|:---:|:---:|
-| **True Legit** | 28,457 | 2 (false alarms) |
-| **True Fraud** | 6 (missed) | 16 (caught) |
+**Prometheus + Grafana** — the API exports prediction counts by decision and
+feature source, latency and SHAP histograms, feature-store hit/miss, and model
+metadata. Grafana is provisioned from source (datasource + dashboard JSON), so
+the dashboard exists on first boot with no manual setup.
 
-**16 of 22 frauds caught with only 2 false alarms.** The val→test AUC-PR drop
-(0.829 → 0.737) is the expected, honest cost of the temporal split — the model
-is judged on a future period it never observed. Result is consistent with the
-comparison run (0.741) up to early-stopping differences. Plot saved to
-`plots/xgboost_test_evaluation.png`.
+</details>
 
-### 6. Real-Time Scoring API — `src/api.py`
+---
 
-The saved model wrapped behind FastAPI (`uvicorn src.api:app --reload`):
+## Design notes
 
-- **`POST /predict`** — accepts raw transaction fields (`Time`, `V1`–`V28`,
-  `Amount`, optional `prev_time`) and derives `hour_of_day`, `time_delta`,
-  and `log_amount` server-side with the exact training formulas — no
-  train/serve skew. Returns `fraud_probability`, `is_fraud`, and the threshold.
-- **`GET /health`**, **`GET /`** — liveness and model info; **`GET /docs`** — Swagger UI.
-- Model + decision threshold load once at startup from `models/`.
-- Pydantic validation rejects malformed payloads with HTTP 422.
+**Why AUC-PR, not accuracy.** At 0.173% positives, a model predicting "never
+fraud" scores 99.83% accuracy and is worthless. AUC-PR only rewards ranking
+actual frauds highly.
 
-Live demo on 16 held-out transactions: **15/16 correct** (the one miss is a
-known model false negative, consistent with 72.7% test recall) at a **median
-latency of ~19 ms** per request.
+**Why a temporal split.** Random splits leak the future into training and
+inflate scores. Sorting by `Time` and slicing gives a pessimistic but honest
+estimate — which is why the test AUC-PR (0.737) sits below validation (0.829).
 
-### 7. Streaming Pipeline — Kafka + Flink on Docker
+**Where the feature store actually helps — measured.** The Redis lookup takes
+**0.66 ms** for 32 features, while deriving them inline takes **0.0002 ms**. For
+*these* features the store is not a latency win: `hour_of_day`, `time_delta`, and
+`log_amount` are three arithmetic operations. Its real value here is
+architectural — one definition shared by training and serving, and reuse across
+models. A feature store pays for itself on latency when features are
+*behavioural aggregates* ("card's average spend over 7 days") that cannot be
+computed from the request alone; this dataset has no customer key, so those
+can't be built from it.
 
-Real-time event flow wired with `docker-compose.yml`:
+**The missed fraud.** One \$1.00 fraud scores P=0.0002 and is missed on every
+path — offline, API, and streaming alike. That consistency is the point: it is a
+genuine model false negative, not serving skew.
 
-```
-kafka_producer.py ──> Kafka topic         PyFlink job          FastAPI /predict
-(test.csv rows)       'transactions' ──> (consumer_job.py) ──> (host, XGBoost)
-                                              │
-                                              v
-                                        Kafka topic 'predictions'
-```
+---
 
-- **Kafka** — single-node KRaft broker (`apache/kafka:3.8.1`), no ZooKeeper.
-  Dual listeners: `localhost:9092` for host clients, `kafka:19092` inside the
-  Docker network. Topics: `transactions` (3 partitions), `predictions`.
-- **Producer** (`src/kafka_producer.py`) — streams `processed/test.csv` rows as
-  JSON at a configurable rate (`--skip/--limit/--rate`), carrying `prev_time`
-  so the API can derive `time_delta`, plus the true label for demo accuracy.
-  Measured ~1,000 msg/s unthrottled.
-- **Flink consumer** (`docker/flink-consumer/`) — PyFlink 1.20 job in a local
-  mini-cluster container. Reads `transactions`, POSTs each event to the FastAPI
-  service on the host (with retry for transient network failures), and sinks
-  the enriched result to `predictions` (also visible via
-  `docker logs fraud-flink-consumer`).
+## Next steps
 
-End-to-end demo: **6,000 transactions streamed through the full path with
-zero errors after retries — every fraud decision identical to offline scoring**
-(10/10 catchable frauds flagged ≥ 0.998, one known false negative, zero false
-alarms).
-
-## Next Steps
-
-- Hyperparameter tuning (Optuna) for the tree models
-- Threshold selection driven by business cost (cost of a missed fraud vs. a false alarm)
-- Model explainability with SHAP on the top V-features
-- Package the best model behind a real-time scoring API
+- Hyperparameter tuning (Optuna) on the tree models
+- Cost-based thresholding (price a missed fraud against a false alarm)
+- Model-drift detection from the Prometheus probability histogram
+- Kubernetes manifests and horizontal API scaling

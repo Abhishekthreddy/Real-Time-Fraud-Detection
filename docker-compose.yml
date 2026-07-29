@@ -1,4 +1,15 @@
+# Real Time Fraud Detection — full stack.
+#
+#   producer -> kafka(transactions) -> flink -> api(XGBoost+SHAP) -> kafka(predictions)
+#                                                 |         \
+#                                              redis      prometheus -> grafana
+#                                            (via Feast)
+#
+# Bring up:  docker compose up -d --build
+# Dashboard: http://localhost:3000   API docs: http://localhost:8000/docs
+
 services:
+  # ── Streaming backbone ────────────────────────────────────────────────────
   kafka:
     image: apache/kafka:3.8.1
     container_name: fraud-kafka
@@ -24,18 +35,118 @@ services:
       timeout: 10s
       retries: 20
 
+  # ── Feature store ─────────────────────────────────────────────────────────
+  redis:
+    image: redis:7.4-alpine
+    container_name: fraud-redis
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--save", "60", "1", "--loglevel", "warning"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # One-shot: registers the feature definitions and pushes features into Redis.
+  # Reuses the API image (it already carries feast + the feature repo).
+  feast-materialize:
+    image: abhishekthreddy/fraud-api:2.0.0
+    build:
+      context: .
+      dockerfile: docker/api/Dockerfile
+    container_name: fraud-feast-materialize
+    depends_on:
+      redis:
+        condition: service_healthy
+    working_dir: /app/feature_repo
+    volumes:
+      - feast-registry:/app/feature_repo/registry
+    # Window covers the synthetic event timestamps built by build_feature_store.py
+    command: >
+      sh -c "feast apply &&
+             feast materialize 2024-01-01T00:00:00 2024-01-04T00:00:00 &&
+             echo 'MATERIALIZE_COMPLETE'"
+    restart: "no"
+
+  # ── Scoring service ───────────────────────────────────────────────────────
+  api:
+    image: abhishekthreddy/fraud-api:2.0.0
+    build:
+      context: .
+      dockerfile: docker/api/Dockerfile
+    container_name: fraud-api
+    ports:
+      - "8000:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+      feast-materialize:
+        condition: service_completed_successfully
+    environment:
+      MODEL_PATH: /app/models/xgboost_model.json
+      META_PATH: /app/models/xgboost_meta.json
+      FEAST_REPO_PATH: /app/feature_repo
+    volumes:
+      - feast-registry:/app/feature_repo/registry
+    restart: unless-stopped
+
+  # ── Stream processor ──────────────────────────────────────────────────────
   flink-consumer:
+    image: abhishekthreddy/fraud-flink-consumer:2.0.0
     build: docker/flink-consumer
     container_name: fraud-flink-consumer
     depends_on:
       kafka:
         condition: service_healthy
+      api:
+        condition: service_healthy
     environment:
       KAFKA_BOOTSTRAP: kafka:19092
       SOURCE_TOPIC: transactions
       SINK_TOPIC: predictions
-      # FastAPI runs on the Windows host
-      API_URL: http://host.docker.internal:8000/predict
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+      # API is now in-network: no host-gateway hop.
+      API_URL: http://api:8000/predict
     restart: unless-stopped
+
+  # ── Monitoring ────────────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    container_name: fraud-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./docker/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=7d"
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    container_name: fraud-grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    environment:
+      # Demo stack: open dashboard, no login prompt.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_DEFAULT_THEME: dark
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/fraud-pipeline.json
+    volumes:
+      - ./docker/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./docker/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    restart: unless-stopped
+
+volumes:
+  redis-data:
+  feast-registry:
+  prometheus-data:
+  grafana-data:

@@ -1,0 +1,19 @@
+project: fraud_detection
+provider: local
+
+# Registry lives in its own directory so a shared volume can be mounted here
+# (materialize job writes it, API reads it) without hiding data/*.parquet,
+# which is baked into the image.
+registry: registry/registry.db
+
+# Online store: Redis, read by the API at lookup time.
+# Host 'redis' resolves inside the compose network.
+online_store:
+  type: redis
+  connection_string: redis:6379
+
+# Offline store: the parquet snapshot that materialization reads from.
+offline_store:
+  type: file
+
+entity_key_serialization_version: 3

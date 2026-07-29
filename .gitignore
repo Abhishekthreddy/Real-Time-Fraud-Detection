@@ -7,6 +7,10 @@ env/
 data/
 processed/
 
+# Feast artefacts (regenerate: python src/build_feature_store.py, then `feast apply`)
+feature_repo/data/
+feature_repo/registry/
+
 # Python
 __pycache__/
 *.py[cod]
