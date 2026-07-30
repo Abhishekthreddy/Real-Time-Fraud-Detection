@@ -1,8 +1,8 @@
 # Real Time Fraud Detection — common tasks.
 # Windows: run these under Git Bash, or copy the commands directly.
 
-DOCKER_NAMESPACE ?= abhishekthreddy
-VERSION          ?= 2.0.0
+DOCKER_NAMESPACE ?= abhishekth741
+VERSION          ?= 2.0.1
 API_IMAGE        := $(DOCKER_NAMESPACE)/fraud-api
 FLINK_IMAGE      := $(DOCKER_NAMESPACE)/fraud-flink-consumer
 

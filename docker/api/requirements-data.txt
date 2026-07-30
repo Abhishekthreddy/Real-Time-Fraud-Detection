@@ -1,0 +1,4 @@
+# Layer 1: array/dataframe/parquet stack.
+numpy
+pandas
+pyarrow

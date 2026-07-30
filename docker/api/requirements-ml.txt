@@ -1,0 +1,6 @@
+# Layer 2: model + explainability.
+# xgboost-cpu (not xgboost) -- identical API and model format, but skips the
+# ~400 MB of nvidia CUDA wheels we never use for CPU inference.
+xgboost-cpu==3.3.0
+scipy
+scikit-learn

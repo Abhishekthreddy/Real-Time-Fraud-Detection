@@ -53,7 +53,7 @@ services:
   # One-shot: registers the feature definitions and pushes features into Redis.
   # Reuses the API image (it already carries feast + the feature repo).
   feast-materialize:
-    image: abhishekthreddy/fraud-api:2.0.0
+    image: abhishekth741/fraud-api:2.0.1
     build:
       context: .
       dockerfile: docker/api/Dockerfile
@@ -73,7 +73,7 @@ services:
 
   # ── Scoring service ───────────────────────────────────────────────────────
   api:
-    image: abhishekthreddy/fraud-api:2.0.0
+    image: abhishekth741/fraud-api:2.0.1
     build:
       context: .
       dockerfile: docker/api/Dockerfile
@@ -95,7 +95,7 @@ services:
 
   # ── Stream processor ──────────────────────────────────────────────────────
   flink-consumer:
-    image: abhishekthreddy/fraud-flink-consumer:2.0.0
+    image: abhishekth741/fraud-flink-consumer:2.0.1
     build: docker/flink-consumer
     container_name: fraud-flink-consumer
     depends_on:

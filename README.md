@@ -111,7 +111,7 @@ validation score.
 git clone https://github.com/Abhishekthreddy/Real-Time-Fraud-Detection.git
 cd Real-Time-Fraud-Detection
 
-docker compose pull           # fetch abhishekthreddy/fraud-api + fraud-flink-consumer
+docker compose pull           # fetch abhishekth741/fraud-api + fraud-flink-consumer
 docker compose up -d --no-build
 ```
 
@@ -119,6 +119,16 @@ The images carry the trained model, the Feast repo, and the materialization
 parquet, so no dataset or training run is needed to bring the stack up.
 (`docker compose pull` is required — the services also declare `build:`, so a
 plain `up` would rebuild from source instead of using Docker Hub.)
+
+Published images:
+
+| Image | Contents | Size |
+|---|---|---|
+| [`abhishekth741/fraud-api`](https://hub.docker.com/r/abhishekth741/fraud-api) | FastAPI + XGBoost + SHAP + Feast; also runs `feast materialize` | 1.3 GB |
+| [`abhishekth741/fraud-flink-consumer`](https://hub.docker.com/r/abhishekth741/fraud-flink-consumer) | PyFlink 1.20 streaming job + Kafka connector | 1.6 GB |
+
+Both are tagged `2.0.1` and `latest`. The remaining services (Kafka, Redis,
+Prometheus, Grafana) use official upstream images.
 
 ### Option B — build from source
 
@@ -335,6 +345,14 @@ can't be built from it.
 **The missed fraud.** One \$1.00 fraud scores P=0.0002 and is missed on every
 path — offline, API, and streaming alike. That consistency is the point: it is a
 genuine model false negative, not serving skew.
+
+**Image size — why `xgboost-cpu`.** The API image started at 2.5 GB, and
+`docker push` kept dying mid-upload on a single ~2 GB layer. Two fixes: the
+stock `xgboost` wheel drags in ~400 MB of NVIDIA CUDA libraries that CPU
+inference never touches, so the build uses **`xgboost-cpu`** (identical API and
+model format — predictions verified bit-identical); and dependencies install
+across four `RUN` layers instead of one, so no single blob dominates the upload.
+Result: **2.5 GB → 1.3 GB**, largest layer 246 MB, and the push completes.
 
 ---
 

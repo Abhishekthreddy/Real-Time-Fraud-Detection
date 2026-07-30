@@ -1,0 +1,2 @@
+# Layer 3: SHAP (pulls numba/llvmlite, kept in its own layer).
+shap==0.52.0

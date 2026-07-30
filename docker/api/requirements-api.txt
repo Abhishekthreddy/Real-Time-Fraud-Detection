@@ -1,0 +1,6 @@
+# Layer 4: feature store + web serving.
+feast[redis]==0.65.0
+fastapi
+uvicorn[standard]
+pydantic
+prometheus-client==0.24.1
