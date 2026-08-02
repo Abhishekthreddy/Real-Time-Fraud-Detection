@@ -22,6 +22,17 @@ decision threshold tuned on validation data.
 <img alt="Docker" src="https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white">
 </p>
 
+### ▶ [Try the interactive demo](https://claude.ai/code/artifact/72cc2c77-323f-48fe-a447-c8a0c97cbb60)
+
+A plain-language walkthrough that needs no setup and no code. Inspect real model
+decisions one by one — including the frauds it missed — and drag the decision
+threshold yourself to see the trade-off between catching fraud and blocking
+honest customers.
+
+Every figure on that page is genuine output from the trained model, exported
+ahead of time (a browser cannot run a 250-tree XGBoost model). Regenerate it
+with `python scripts/export_demo_data.py`.
+
 ---
 
 ## Architecture

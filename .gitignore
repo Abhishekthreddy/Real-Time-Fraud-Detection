@@ -25,3 +25,6 @@ __pycache__/
 Thumbs.db
 .vscode/
 .idea/
+
+# Generated demo payload for the interactive page (rebuild: python scripts/export_demo_data.py)
+demo_data.json
