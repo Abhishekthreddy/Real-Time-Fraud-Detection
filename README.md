@@ -95,10 +95,12 @@ The validation → test drop (0.829 → 0.737) is expected and honest: the split
 |---|:---:|:---:|
 | Logistic Regression | 0.8428 | 0.6483 |
 | Random Forest | 0.8306 | 0.7186 |
-| **XGBoost** | 0.8288 | **0.7409** |
+| **XGBoost** | 0.8288 | **0.7370** |
 
 XGBoost generalises best to the unseen future window despite a marginally lower
 validation score.
+
+XGBoost figures are for the saved, early-stopped model. The separate 300-tree comparison run in src/evaluate_auc_pr.py, shown in the comparison plot, scored 0.8292 validation and 0.7409 test.
 
 ### Pipeline (measured end-to-end)
 
